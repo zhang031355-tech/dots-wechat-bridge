@@ -1,4 +1,4 @@
-# 实测记录：2026-12-03
+# 实测记录：2026-12-03 至 2026-12-04（北京时间）
 
 基线：b00ebf8ae009556959917bdc802a8ed202e28d1e，原 0.5.0。
 测试环境：Linux x86_64，Python 3.12.16，psycopg 3.3.2。
@@ -9,7 +9,7 @@ PostgreSQL 18.1 从官方源码构建，源码 SHA256 已与官方发布的校�
 | 检查 | 实际结果 | 范围及限制 |
 |---|---|---|
 | 原项目修改前测试 | 88/88 OK，1.030 s | 原样运行，无真实账号 |
-| 最终离线回归 | 99/99 OK，1.975 s | 原 88 + 新增 11，含真实本地 TLS 回调 |
+| 最终离线回归 | 101/101 OK | 原 88 + 新增 13，含本地 TLS 和无真实账号预检 |
 | schema --check | 通过 | 对外工具和事件 schema 保持一致 |
 | pip check | 通过 | 固定本地与云端依赖 |
 | PG 回归与集成 | 89/89 OK，7.679 s | 79 项原测试在 PG 重跑 + 10 项新增集成 |
@@ -28,8 +28,8 @@ PostgreSQL 18.1 从官方源码构建，源码 SHA256 已与官方发布的校�
 | 官方 Tunnel Runtime 启动 | 通过 | v0.0.22 amd64 官方 ZIP SHA256 校验后实际执行 |
 | 运行链路健康 | 通过 | 真 runtime + 真桥接子进程 + 真 PG + 本地模拟控制端；21 次本地 poll 后 ready |
 | 只读挂载启动 | 通过 | Linux mount namespace 将项目目录 remount 为只读，/tmp 可写，真实 runtime 健康通过 |
-| 完整 OCI 镜像构建 | **未通过环境关卡** | 已实际尝试 Buildah；到 RUN 阶段因 remount /dev readonly: operation not permitted 失败 |
-| GitHub Actions 容器复测 | **未运行** | cloud.yml 已写好；远端分支写入 403，尚未 push/触发 |
+| 完整 OCI 镜像构建 | GitHub Actions 通过 | 初次 Buildah 因开发环境 /dev 挂载权限失败，改在官方 runner 完成 docker build |
+| GitHub Actions 容器复测 | **成功，1m 3s** | run 47112543505，commit 681a67f；0.1 vCPU / 256 MiB、read-only、tmpfs /tmp 下 ready=true，模拟控制端 poll 105 次 |
 | Hostless 数据库配置 | 通过登录界面核实 | PostgreSQL 18.7 Verified、Healthy；授权缩容 0.2 vCPU / 256 MB，Session 连接池已启用 |
 | Hostless 应用与真实微信闭环 | **未运行** | 尚未部署应用/填写秘密；未动真实绑定及订阅 |
 
@@ -82,3 +82,12 @@ getaddrinfo 均返回 gaierror，未进入真实 TLS/HTTP 阶段。没有修改 
 REPEATABLE READ，重新运行 89/89 通过。随后 20 MiB 恢复及官方 runtime
 smoke 也重新执行通过。Hostless 连接池 UI 已验证，不冒称本地测试经过真实
 Hostless PgBouncer 或已验证其公网 TLS。
+
+2026-12-04 补充：新增网络预检模式及两项离线用例后，101/101 通过。
+新增数据库只读预检集成用例待下一次 CI 执行。预检不读取 runtime key、
+聊天表或启动 Tunnel；未配置数据库时明确报告 not_configured，不能将
+网络就绪当成数据库或微信验收。
+
+已通过的完整 CI：[47112543505](https://github.com/zhang031355-tech/dots-wechat-bridge/actions/runs/47112543505)。
+其唯一警告是 checkout@v4 / setup-python@v5 使用的 Node 20 已废弃，runner
+自动改用 Node 24 执行；构建、测试及容器 smoke 全部成功。

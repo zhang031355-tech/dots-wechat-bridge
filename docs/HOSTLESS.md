@@ -114,6 +114,7 @@ Tunnel 健康监听保留 127.0.0.1；公共健康返回后台缓存值，避免
 | BRIDGE_CALLBACK_HOSTS | connectors.api.openai.com，精确主机名 | 否 |
 | BRIDGE_STATE_SEED | 首次导入私密状态，见下一节；不是代码或共享文件 | **是，一次性** |
 | BRIDGE_ACTIVATE | 正式切换时才设 1；未设置时拒绝启动真实实例 | 否 |
+| BRIDGE_PREFLIGHT | 云端预检时设 1，不启动 Tunnel 或微信轮询；正式切换前移除 | 否 |
 | BRIDGE_RUNTIME_DIR | /tmp/dotsbridge（默认） | 否 |
 | PORT | 由平台注入；代码读取此值 | 否 |
 | GOMEMLIMIT / GOMAXPROCS | 镜像默认 64MiB / 1；Go 内存软目标，不替代平台硬限额 | 否 |
@@ -137,6 +138,21 @@ Hostless Settings → General → Connection pooling 已经本人授权设为 Se
 Docker 安装官方 **tunnel-client-runtime 0.0.22**，支持 amd64 / arm64 并固定
 各自发行 ZIP 的 SHA256，保留 LICENSE / NOTICE / 依赖清单。amd64 已实跑；
 arm64 路径尚未在此执行环境运行。所有 pip 依赖在构建阶段安装；运行目录只读。
+
+### 云端预检，保留手机旧实例
+
+首次创建应用可只填 `BRIDGE_PREFLIGHT=1`，其他运行密钥暂不填，使用上表的
+单实例资源和启动命令。此时应用仅对四个固定公共域名做 DNS、校验证书的
+HTTPS HEAD 请求，不使用 runtime key，不登录、不拉取聊天、不投递事件。
+每十分钟输出一份无凭据的网络/资源结果；这不是制造应用访问的保活措施。
+`/readyz` 只表示这些预检通过，不表示 Tunnel 或微信已连通。
+
+随后由本人在 Hostless 环境变量秘密界面私下填写 `BRIDGE_DATABASE_URL`。
+预检只读取版本、执行 SELECT 1、核验两个独立客户端的会话锁互斥；不读取
+聊天表，不创建业务表或改动绑定。日志中的 `database.status=not_configured`
+表示尚未测数据库，即使 HTTP 已就绪也不能当作数据库验收。
+网络/数据库均通过后再安排下一节的正式迁移。`BRIDGE_PREFLIGHT=1` 与
+`BRIDGE_ACTIVATE=1` 互斥；同时设置会拒绝启动。正式切换移除预检变量。
 
 ## 5. 手机一次性迁移与回滚
 
@@ -182,13 +198,15 @@ arm64 路径尚未在此执行环境运行。所有 pip 依赖在构建阶段安
 ## 6. 测试与未通过关卡
 
 实际结果见 [HOSTLESS_TEST_RECORD.md](HOSTLESS_TEST_RECORD.md)。当前已通过
-99 项离线测试（原 88 + 新增 11）、89 项真实 PostgreSQL 18.1 集成/复用回归、
+101 项离线测试（原 88 + 新增 13）、89 项真实 PostgreSQL 集成/复用回归、
 本地 TLS 签名回调、官方 runtime 启动和只读挂载、小样本及 20 MiB 资源检查。
 这些测试均使用合成账号、消息及回调；没有向真实微信发送消息。
 
-完整 OCI/Docker 构建尝试在当前执行环境因 /dev 挂载权限失败，未伪称成功。
-已准备 cloud.yml 在具备 Docker 的 GitHub Actions 中复测，但远端写权限恢复前
-没有推送或触发它。Hostless 实机 DNS、TLS、真实 callback 和微信回复尚未验收。
+初次 OCI 构建因开发环境 /dev 权限失败后，已在 GitHub Actions 完成真实
+Docker 构建和只读根目录、0.1 vCPU / 256 MiB 容器启动验收：
+[CI 47112543505](https://github.com/zhang031355-tech/dots-wechat-bridge/actions/runs/47112543505)。
+新增预检的数据库集成用例待下一次 CI 执行。Hostless 实机 DNS、TLS、
+真实 callback 和微信回复尚未验收。
 
 数据库健康、引擎实际版本、最小规格和实际账期已由登录界面核实。
 云端架构/内存/CPU/OOM、重启后的真实
