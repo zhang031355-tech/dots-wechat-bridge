@@ -64,6 +64,10 @@ def main():
     os.umask(0o077)
     try:
         root = Path(__file__).resolve().parents[1]
+        if os.environ.get('BRIDGE_PREFLIGHT') == '1':
+            preflight_spec = spec_from_file_location('cloud_preflight', root/'scripts/cloud-preflight.py')
+            preflight = module_from_spec(preflight_spec); preflight_spec.loader.exec_module(preflight)
+            return preflight.main()
         runtime = os.environ.get('BRIDGE_RUNTIME_DIR', '/tmp/dotsbridge')
         profile = render(root, runtime, os.environ)
         if os.environ.get('BRIDGE_ACTIVATE') != '1':

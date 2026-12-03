@@ -30,5 +30,19 @@ def healthy(directory):
         return False
 
 
+def preflight_healthy():
+    connection = None
+    try:
+        connection = http.client.HTTPConnection('127.0.0.1', int(os.environ.get('PORT', '8080')), timeout=3)
+        connection.request('GET', '/readyz')
+        return connection.getresponse().status == 200
+    except Exception:
+        return False
+    finally:
+        if connection:
+            connection.close()
+
+
 if __name__ == '__main__':
-    sys.exit(0 if healthy(Path(os.environ.get('BRIDGE_RUNTIME_DIR', '/tmp/dotsbridge')) / 'state') else 1)
+    ok = preflight_healthy() if os.environ.get('BRIDGE_PREFLIGHT') == '1' else healthy(Path(os.environ.get('BRIDGE_RUNTIME_DIR', '/tmp/dotsbridge')) / 'state')
+    sys.exit(0 if ok else 1)

@@ -125,6 +125,20 @@ class Durability(WeixinTests):
             first.close()
         second = Postgres(self.url, exclusive=True); second.close()
 
+    def test_database_preflight_checks_sessions_without_reading_chat_tables(self):
+        spec = importlib.util.spec_from_file_location('cloud_preflight', ROOT/'scripts/cloud-preflight.py')
+        preflight = importlib.util.module_from_spec(spec); spec.loader.exec_module(preflight)
+        statements = []
+        original = Postgres.execute
+        def record(db, sql, args=()):
+            statements.append(sql)
+            return original(db, sql, args)
+        with patch.object(Postgres, 'execute', record):
+            result = preflight.check_database(self.url)
+        self.assertEqual(result['status'], 'ok')
+        self.assertTrue(result['exclusive_session_verified'])
+        self.assertEqual(statements, ['SHOW server_version', 'SELECT 1', 'SELECT 1', 'SELECT 1'])
+
     def test_database_disconnect_prevents_message_post(self):
         self.ingest(self.message()); mid = self.inbound_id()
         self.probe.weixin.queue_reply(mid, 'fixture')
