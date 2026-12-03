@@ -21,6 +21,27 @@ def script(name):
 
 
 class CloudTests(unittest.TestCase):
+    def test_network_preflight_does_not_start_a_tunnel_or_access_chats(self):
+        preflight = script('cloud-preflight.py')
+        success = {'dns': True, 'tls': True, 'http_status': 404}
+        with patch.dict(os.environ, {'BRIDGE_DATABASE_URL': '', 'CONTROL_PLANE_API_KEY': 'synthetic-secret'}), patch.object(preflight.network, 'check', return_value=success) as check, patch.object(preflight, 'Postgres') as database:
+            result = preflight.run_checks()
+        self.assertTrue(result['ok'])
+        self.assertEqual(check.call_count, 4)
+        database.assert_not_called()
+        self.assertFalse(result['real_openai_tunnel'])
+        self.assertFalse(result['event_callback_verified'])
+        self.assertNotIn('synthetic-secret', json.dumps(result))
+
+    def test_network_preflight_redacts_database_errors_and_rejects_activation(self):
+        preflight = script('cloud-preflight.py')
+        with patch.object(preflight, 'Postgres', side_effect=RuntimeError('synthetic-private-dsn')):
+            result = preflight.check_database('synthetic-private-dsn')
+        self.assertEqual(result['status'], 'failed')
+        self.assertNotIn('synthetic-private-dsn', json.dumps(result))
+        with patch.dict(os.environ, {'BRIDGE_ACTIVATE': '1'}), self.assertRaisesRegex(ValueError, 'mutually_exclusive'):
+            preflight.main()
+
     def test_parameter_conversion_respects_sql_literals(self):
         self.assertEqual(parameters("SELECT '?', 'it''s ?', ?, '100%'"), "SELECT '?', 'it''s ?', %s, '100%%'")
 
