@@ -66,6 +66,7 @@ class CloudTests(unittest.TestCase):
         env['BRIDGE_CALLBACK_HOSTS'] = 'connectors.api.openai.com'
         with self.assertRaises(ValueError): script('cloud-entrypoint.py').render(ROOT, '/app/runtime', env)
 
+    @unittest.skipUnless(importlib.util.find_spec('psycopg'), 'optional PostgreSQL driver is not installed')
     def test_unverified_database_tls_rejected_before_connect(self):
         with self.assertRaisesRegex(StorageError, 'tls_verification_required'):
             Postgres('postgresql://fixture:fixture@db.example.test/dots?sslmode=disable')
