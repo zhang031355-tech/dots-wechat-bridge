@@ -245,6 +245,8 @@ class OutboundStore:
                         if offset != row['received'] or row['status'] != 'uploading':
                             raise WeixinError('invalid_upload_range')
                         output.write(block); output.flush(); os.fsync(output.fileno())
+                        if self.db.remote:
+                            self.db.put_blob(upload_id, offset, block)
                         self.db.execute('UPDATE weixin_uploads SET received=? WHERE id=?', (offset + len(block), upload_id))
             except OSError:
                 raise WeixinError('upload_cache_unavailable') from None
@@ -283,6 +285,7 @@ class OutboundStore:
                 kind = exc.kind if isinstance(exc, WeixinError) else 'upload_cache_unavailable'
                 # Commit terminal failure so a conflicting upload cannot be silently reused.
                 self.db.execute("UPDATE weixin_uploads SET status='error',error_kind=? WHERE id=?", (kind, upload_id))
+                self.db.delete_file(self.path(upload_id))
                 self.path(upload_id).unlink(missing_ok=True)
                 return self.metadata(self.authorized(upload_id))
             return self.metadata(self.authorized(upload_id))
@@ -365,10 +368,11 @@ class OutboundStore:
                 active = self.db.execute("SELECT status FROM weixin_outbox WHERE message_id=?", (row['send_id'],)).fetchone()
                 if active and active['status'] in ('sending', 'preparing'):
                     continue
+                self.db.delete_file(self.path(row['id']))
                 self.path(row['id']).unlink(missing_ok=True)
                 self.db.execute("UPDATE weixin_uploads SET status='expired' WHERE id=?", (row['id'],))
                 self.db.execute("UPDATE weixin_outbox SET status='rejected',error_kind='upload_expired',item_json=NULL WHERE upload_id=? AND status IN ('queued','context_required','auth_required')", (row['id'],))
-            self.db.execute("UPDATE weixin_outbox SET item_json=NULL WHERE status IN ('accepted','rejected','delivery_unknown') AND upload_id IS NOT NULL")
+            self.db.execute("UPDATE weixin_outbox SET item_json=NULL WHERE status IN ('accepted','rejected','delivery_unknown') AND upload_id IS NOT NULL AND item_json IS NOT NULL")
         # A file created before an interrupted begin transaction has no reservation.
         for path in self.directory.glob('up_*'):
             with self.lock:
