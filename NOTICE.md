@@ -9,3 +9,9 @@ OpenAI/tunnel-client is installed separately from its official distribution. Fol
 Python dependencies are installed separately from their publishers: cryptography (Apache-2.0 OR BSD-3-Clause), Pillow (MIT-CMU), cffi (MIT-0), pycparser (BSD-3-Clause), qrcode (BSD-3-Clause). The pinned distributions include their own notices. No dependency binaries are bundled here.
 
 All account labels, tokens and cryptographic keys in offline tests are deliberately synthetic fixtures. This repository includes no deployment credentials or private message history. This independent project is not affiliated with or endorsed by OpenAI or Tencent.
+
+The optional cloud dependency set additionally installs psycopg / psycopg-binary
+(LGPL-3.0) and typing_extensions (PSF-2.0). Their installed distributions retain
+their upstream notices, including notices for bundled libpq and TLS libraries.
+Cloud images download the official tunnel-client-runtime distribution separately,
+verify its pinned SHA256, and retain its LICENSE, NOTICE and dependency notices.

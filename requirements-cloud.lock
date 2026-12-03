@@ -1,0 +1,4 @@
+-r requirements.lock
+psycopg==3.3.2
+psycopg-binary==3.3.2
+typing_extensions==4.16.0
