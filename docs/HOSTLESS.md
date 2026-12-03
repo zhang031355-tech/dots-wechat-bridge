@@ -198,14 +198,16 @@ HTTPS HEAD 请求，不使用 runtime key，不登录、不拉取聊天、不投
 ## 6. 测试与未通过关卡
 
 实际结果见 [HOSTLESS_TEST_RECORD.md](HOSTLESS_TEST_RECORD.md)。当前已通过
-101 项离线测试（原 88 + 新增 13）、89 项真实 PostgreSQL 集成/复用回归、
+101 项离线测试（原 88 + 新增 13）、90 项真实 PostgreSQL 集成/复用回归、
 本地 TLS 签名回调、官方 runtime 启动和只读挂载、小样本及 20 MiB 资源检查。
 这些测试均使用合成账号、消息及回调；没有向真实微信发送消息。
 
 初次 OCI 构建因开发环境 /dev 权限失败后，已在 GitHub Actions 完成真实
 Docker 构建和只读根目录、0.1 vCPU / 256 MiB 容器启动验收：
-[CI 47112543505](https://github.com/zhang031355-tech/dots-wechat-bridge/actions/runs/47112543505)。
-新增预检的数据库集成用例待下一次 CI 执行。Hostless 实机 DNS、TLS、
+[CI 47231246535](https://github.com/zhang031355-tech/dots-wechat-bridge/actions/runs/47231246535)。
+新增预检的数据库集成用例已经实际执行通过。仅安装原 SQLite 依赖时，
+100 项通过，1 项 PG 专用测试按条件跳过；云端安装 PG 驱动时 101 项均执行。
+Hostless 实机 DNS、TLS、
 真实 callback 和微信回复尚未验收。
 
 数据库健康、引擎实际版本、最小规格和实际账期已由登录界面核实。
