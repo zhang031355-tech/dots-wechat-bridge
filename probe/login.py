@@ -43,7 +43,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     directory = Path(args.state_dir)
-    probe = Probe(directory)
+    probe = Probe(directory, exclusive=bool(os.environ.get('BRIDGE_DATABASE_URL')))
     login_file, display_file = directory / "weixin-login.json", directory / "weixin-qr-content.txt"
     try:
         if args.start:

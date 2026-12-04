@@ -292,9 +292,9 @@ class MediaStore:
             if status == 'queued' and self.db.execute("SELECT count(*) FROM weixin_attachments WHERE status IN ('queued','downloading')").fetchone()[0] >= 32:
                 status, error, ref = 'error', 'media_queue_busy', None
             now = self.clock()
-            self.db.execute('''INSERT OR IGNORE INTO weixin_attachments
+            self.db.execute('''INSERT INTO weixin_attachments
                 (id,message_id,account,peer,kind,filename,ref_json,status,error_kind,created_at,expires_at,provenance)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING''',
                 (aid, message_id, account, peer, kind, name, encoded(ref) if ref else None,
                  status, error, now, now + RETENTION, encoded(provenance)))
 
@@ -311,8 +311,9 @@ class MediaStore:
         with self.lock, self.db:
             rows = self.db.execute("SELECT id FROM weixin_attachments WHERE expires_at<=? AND status!='expired'", (now,)).fetchall()
             for row in rows:
+                self.db.delete_file(self.path(row['id']))
                 self.path(row['id']).unlink(missing_ok=True)
-            self.db.execute("UPDATE weixin_attachments SET status='expired',ref_json=NULL WHERE expires_at<=?", (now,))
+            self.db.execute("UPDATE weixin_attachments SET status='expired',ref_json=NULL WHERE expires_at<=? AND status!='expired'", (now,))
         # Remove only our own incomplete files left by interrupted writes.
         for path in self.directory.glob('att_*.part'):
             if now - path.stat().st_mtime > 3600:
@@ -326,7 +327,7 @@ class MediaStore:
     def cache_usage(self):
         """Caller holds lock; outgoing reservations share the existing 128MiB budget."""
         total = self.db.execute("SELECT coalesce(sum(size),0) FROM weixin_attachments WHERE status='cached'").fetchone()[0]
-        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='weixin_uploads'").fetchone():
+        if self.db.table_exists("weixin_uploads"):
             total += self.db.execute("SELECT coalesce(sum(size),0) FROM weixin_uploads WHERE status IN ('uploading','ready','committed')").fetchone()[0]
         return total
 
@@ -350,6 +351,7 @@ class MediaStore:
                 with os.fdopen(fd, 'wb') as output:
                     output.write(raw); output.flush(); os.fsync(output.fileno())
                 os.replace(temp, self.path(row['id']))
+                self.db.save_file(self.path(row['id']))
                 self.db.execute("UPDATE weixin_attachments SET status='cached',size=?,mime_type=?,sha256=?,error_kind=NULL,ref_json=NULL WHERE id=?",
                                 (len(raw), mime, hashlib.sha256(raw).hexdigest(), row['id']))
         except Exception as exc:

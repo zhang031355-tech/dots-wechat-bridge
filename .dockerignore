@@ -1,0 +1,10 @@
+.git
+.venv
+runtime
+bin
+**/__pycache__
+**/*.sqlite*
+**/*.log
+**/*.key
+.env*
+probe/state

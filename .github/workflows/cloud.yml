@@ -1,0 +1,34 @@
+name: Cloud storage and container regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  postgres-and-container:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic-ci-only
+          POSTGRES_DB: bridge_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:synthetic-ci-only@127.0.0.1:5432/bridge_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-cloud.lock
+      - run: python -m unittest discover -s probe_tests
+      - run: python scripts/generate-schema.py --check
+      - run: python scripts/test-postgres.py
+      - run: python scripts/pg-resource-check.py
+      - run: docker build -t dotsbridge:test .
+      - run: BRIDGE_TEST_IMAGE=dotsbridge:test python scripts/runtime-smoke.py

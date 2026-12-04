@@ -18,17 +18,18 @@ from pathlib import Path
 import re
 import secrets
 import socket
-import sqlite3
 import ssl
 import sys
 import threading
 import time
 from urllib.parse import urlsplit
 try:
+    from .storage import connect, StorageError
     from .weixin import WeixinStore, WeixinError, MESSAGE_EVENT
     from .media import MediaStore
     from .outbound import OutboundStore, upload_tools, MAX_RPC_BYTES
 except ImportError:
+    from storage import connect, StorageError
     from weixin import WeixinStore, WeixinError, MESSAGE_EVENT
     from media import MediaStore
     from outbound import OutboundStore, upload_tools, MAX_RPC_BYTES
@@ -107,7 +108,10 @@ def record_rpc_diagnostic(directory, request, response=None, completed=False):
                  "Callback verification failed": "callback_verification_failed"}
         if error.get("message") in kinds:
             record["error_kind"] = kinds[error["message"]]
-    fd = os.open(Path(directory) / "rpc-diagnostics.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    log = Path(directory) / "rpc-diagnostics.jsonl"
+    if log.exists() and log.stat().st_size > 262144:
+        os.replace(log, log.with_suffix(".previous"))
+    fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.write(fd, (canonical(record) + "\n").encode())
     finally:
@@ -247,7 +251,7 @@ def post_https(url, body, request_headers, allowed_hosts):
 
 
 class Probe:
-    def __init__(self, directory, post=None, allowed_hosts=(), clock=time.time, weixin_client=None):
+    def __init__(self, directory, post=None, allowed_hosts=(), clock=time.time, weixin_client=None, database_url=None, exclusive=False):
         directory = Path(directory)
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -256,9 +260,7 @@ class Probe:
         self.clock = clock
         self.post = post or (lambda url, body, hdrs: post_https(url, body, hdrs, set(allowed_hosts)))
         self.allowed_hosts = set(allowed_hosts)
-        self.db = sqlite3.connect(directory / "probe.sqlite", check_same_thread=False)
-        os.chmod(directory / "probe.sqlite", 0o600)
-        self.db.row_factory = sqlite3.Row
+        self.db = connect(directory, database_url, exclusive=exclusive)
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA busy_timeout=5000;
@@ -273,13 +275,22 @@ class Probe:
         """)
         for table, name, definition in [("subscriptions", "name", "TEXT NOT NULL DEFAULT 'test.ping'"),
                                          ("pings", "name", "TEXT NOT NULL DEFAULT 'test.ping'"),
-                                         ("pings", "message_id", "TEXT")]:
-            if name not in {row["name"] for row in self.db.execute("PRAGMA table_info(" + table + ")")}:
+                                         ("pings", "message_id", "TEXT"), ("pings", "last_error", "TEXT"), ("pings", "last_http", "INTEGER")]:
+            if name not in set(self.db.columns(table)):
                 self.db.execute("ALTER TABLE " + table + " ADD COLUMN " + name + " " + definition)
         self.db.commit()
         self.weixin = WeixinStore(self, weixin_client)
         self.media = MediaStore(self)
         self.outbound = OutboundStore(self)
+        if self.db.remote:
+            self.restore_media()
+
+    def restore_media(self):
+        """Rebuild disposable local files from durable, transactionally committed bytes."""
+        for row in self.db.execute("SELECT * FROM weixin_attachments WHERE status='cached' AND expires_at>?", (self.clock(),)).fetchall():
+            self.db.restore_file(self.media.path(row["id"]), row["size"], row["sha256"])
+        for row in self.db.execute("SELECT * FROM weixin_uploads WHERE status IN ('uploading','ready','committed') AND expires_at>?", (self.clock(),)).fetchall():
+            self.db.restore_file(self.outbound.path(row["id"]), row["received"], row["sha256"] if row["status"] != "uploading" else None)
 
     def close(self):
         self.db.close()
@@ -341,7 +352,7 @@ class Probe:
             except Exception:
                 raise RpcError(-32015, "Callback verification failed", "challenge_failed") from None
         with self.lock, self.db:
-            self.db.execute("INSERT OR REPLACE INTO subscriptions(id,url,secret,old_secret,rotate_until,expires,verified_at,name) VALUES (?,?,?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO subscriptions(id,url,secret,old_secret,rotate_until,expires,verified_at,name) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET url=excluded.url,secret=excluded.secret,old_secret=excluded.old_secret,rotate_until=excluded.rotate_until,expires=excluded.expires,verified_at=excluded.verified_at,name=excluded.name",
                             (sub_id, sub["url"], secret, sub["old_secret"], sub["rotate_until"], expires,
                              old["verified_at"] if cached else now, params["name"]))
         return {"id": sub_id, "refreshBefore": self.iso(expires), "cursor": None, "truncated": False}
@@ -388,7 +399,7 @@ class Probe:
 
     def status(self):
         with self.lock:
-            rows = self.db.execute("SELECT id,status,attempts,ack_at FROM pings ORDER BY rowid DESC LIMIT 10").fetchall()
+            rows = self.db.execute("SELECT id,status,attempts,ack_at,last_error,last_http FROM pings ORDER BY rowid DESC LIMIT 10").fetchall()
             count = self.db.execute("SELECT count(*) FROM subscriptions WHERE expires>?", (self.clock(),)).fetchone()[0]
         return {"active_subscriptions": count, "events": [dict(x) for x in rows], "weixin_connected": self.weixin.status()["connected"],
                 "recent_rpc": read_rpc_diagnostics(self.directory)}
@@ -409,7 +420,7 @@ class Probe:
                 event_id = "evt_" + hashlib.sha256(canonical([MESSAGE_EVENT, sub["id"], row["id"]]).encode()).hexdigest()[:32]
                 body = canonical({"eventId": event_id, "name": MESSAGE_EVENT, "timestamp": self.iso(row["created_at"]),
                                   "data": {"message_id": row["id"]}, "cursor": None})
-                self.db.execute("INSERT OR IGNORE INTO pings(id,nonce,sub_id,body,status,name,message_id) VALUES(?,'',?,?,'queued',?,?)", (event_id, sub["id"], body, MESSAGE_EVENT, row["id"]))
+                self.db.execute("INSERT INTO pings(id,nonce,sub_id,body,status,name,message_id) VALUES(?,'',?,?,'queued',?,?) ON CONFLICT(id) DO NOTHING", (event_id, sub["id"], body, MESSAGE_EVENT, row["id"]))
                 self.db.execute("UPDATE weixin_inbox SET event_id=? WHERE id=?", (event_id, row["id"]))
         return len(rows)
 
@@ -429,13 +440,20 @@ class Probe:
         body, sub = row["body"].encode(), dict(sub_row)
         try:
             code, _ = self.post(sub["url"], body, headers(sub, row["id"], body, now))
+            failure = None
+        except socket.gaierror:
+            code, failure = 0, "callback_dns_error"
+        except ssl.SSLError:
+            code, failure = 0, "callback_tls_error"
+        except (TimeoutError, socket.timeout):
+            code, failure = 0, "callback_timeout"
         except Exception:
-            code = 0
+            code, failure = 0, "callback_network_error"
         next_status = "delivered" if 200 <= code < 300 else "queued"
         if code in (410, 413) or (300 <= code < 500 and code not in (408, 429)) or attempt >= 6:
             next_status = "failed" if not 200 <= code < 300 else "delivered"
         with self.lock, self.db:
-            self.db.execute("UPDATE pings SET status=? WHERE id=? AND status='queued'", (next_status, row["id"]))
+            self.db.execute("UPDATE pings SET status=?,last_error=?,last_http=? WHERE id=? AND status='queued'", (next_status, failure or (None if 200 <= code < 300 else "callback_http_error"), code or None, row["id"]))
             if code == 410:
                 self.db.execute("UPDATE subscriptions SET expires=0 WHERE id=?", (sub["id"],))
         return True
@@ -566,7 +584,7 @@ def main():
         except BlockingIOError:
             print("bridge already running for this private state directory", file=sys.stderr)
             return 1
-    probe = Probe(args.state_dir, allowed_hosts=args.allow_callback_host)
+    probe = Probe(args.state_dir, allowed_hosts=args.allow_callback_host, exclusive=not (args.emit or args.status))
     if args.emit or args.status:
         try:
             print(canonical(probe.emit() if args.emit else probe.status()))
@@ -586,6 +604,9 @@ def main():
                 probe.queue_weixin_messages()
                 probe.deliver_once()
                 probe.outbound.cleanup()
+                (probe.directory / "worker-heartbeat").touch(mode=0o600)
+            except StorageError:
+                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
             except Exception:
                 print("probe delivery failed; diagnostic content redacted", file=sys.stderr)
     worker = threading.Thread(target=pump, daemon=True)
@@ -594,6 +615,8 @@ def main():
         while not stop.wait(.5):
             try:
                 probe.weixin.send_once()
+            except StorageError:
+                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
             except Exception:
                 print('weixin send failed; diagnostic content redacted', file=sys.stderr)
     sender = threading.Thread(target=send_weixin, daemon=True)
@@ -602,6 +625,8 @@ def main():
         while not stop.wait(0.5):
             try:
                 probe.weixin.poll_once()
+            except StorageError:
+                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
             except Exception:
                 print("weixin poll failed; diagnostic content redacted", file=sys.stderr)
     poller = threading.Thread(target=poll_weixin, daemon=True)
@@ -610,6 +635,8 @@ def main():
         while not stop.wait(.5):
             try:
                 probe.media.process_once()
+            except StorageError:
+                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
             except Exception:
                 print("media processing failed; diagnostic content redacted", file=sys.stderr)
     media_worker = threading.Thread(target=process_media, daemon=True)
@@ -630,6 +657,8 @@ def main():
                     if diagnostic:
                         print(diagnostic, file=sys.stderr, flush=True)
                     response = probe.rpc(request)
+                    if probe.db.failed:
+                        os._exit(75)
                     record_rpc_diagnostic(args.state_dir, request, response, completed=True)
                     diagnostic = subscription_diagnostic(request, response)
                     if diagnostic:
@@ -650,4 +679,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        print('bridge_start_or_storage_failed; private details redacted', file=sys.stderr)
+        sys.exit(75)

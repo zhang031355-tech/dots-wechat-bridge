@@ -161,7 +161,7 @@ class WeixinStore:
                 context_at REAL, error_kind TEXT, server_code INTEGER, accepted_at REAL,
                 created_at REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'reply');
         """)
-        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(weixin_outbox)")}
+        columns = set(self.db.columns("weixin_outbox"))
         for name, sql_type in (("api_result", "TEXT"), ("recipient_confirmed_at", "REAL"),
                                ("upload_id", "TEXT"), ("source_message_id", "TEXT"), ("item_json", "TEXT")):
             if name not in columns:
@@ -239,7 +239,7 @@ class WeixinStore:
                 identity = "wx_" + hashlib.sha256(encoded([account["id"], account["owner"], str(source)]).encode()).hexdigest()[:32]
                 created_ms = msg.get("create_time_ms")
                 created_ms = created_ms if isinstance(created_ms, (float, int)) and 0 < created_ms <= (now + 300) * 1000 else now * 1000
-                changed = self.db.execute("INSERT OR IGNORE INTO weixin_inbox VALUES(?,?,?,?,?,?,?,?,NULL)",
+                changed = self.db.execute("INSERT INTO weixin_inbox(id,account,peer,source_id,text,created_at,kind,unsupported,event_id) VALUES(?,?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO NOTHING",
                     (identity, account["id"], account["owner"], str(source), content, created_ms / 1000,
                      "mixed" if content and has_media else "media" if has_media else "text" if content else "unsupported", encoded(unsupported))).rowcount
                 if not changed:
@@ -250,7 +250,7 @@ class WeixinStore:
                 if isinstance(context, str) and 0 < len(context) <= 16384:
                     old = self.db.execute("SELECT source_ms FROM weixin_peers WHERE account=? AND peer=?", (account["id"], account["owner"])).fetchone()
                     if not old or created_ms >= old["source_ms"]:
-                        self.db.execute("INSERT OR REPLACE INTO weixin_peers VALUES(?,?,?,?,?)", (account["id"], account["owner"], context, created_ms, now))
+                        self.db.execute("INSERT INTO weixin_peers VALUES(?,?,?,?,?) ON CONFLICT(account,peer) DO UPDATE SET token=excluded.token,source_ms=excluded.source_ms,received_at=excluded.received_at", (account["id"], account["owner"], context, created_ms, now))
                         self.db.execute("UPDATE weixin_outbox SET status='queued',next_at=0 WHERE account=? AND peer=? AND status='context_required' AND attempts<3",
                                         (account["id"], account["owner"]))
             cursor = response.get("get_updates_buf")
