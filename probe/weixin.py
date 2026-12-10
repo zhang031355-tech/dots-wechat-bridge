@@ -186,7 +186,11 @@ class WeixinStore:
             self.db.execute("INSERT INTO weixin_accounts(id,owner,token,base_url) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token,base_url=excluded.base_url,status='ready',last_error=NULL,last_poll=NULL",
                             (account, owner, token, base))
             self.db.execute("UPDATE weixin_outbox SET status='queued',next_at=0 WHERE account=? AND status='auth_required'", (account,))
+        self.send_wake()
         return {"connected": True, "owner_only": True}
+
+    def send_wake(self):
+        self.probe.send_wake.set()
 
     def account(self):
         with self.lock:
@@ -256,31 +260,43 @@ class WeixinStore:
             cursor = response.get("get_updates_buf")
             self.db.execute("UPDATE weixin_accounts SET cursor=CASE WHEN ?!='' THEN ? ELSE cursor END,last_poll=?,last_error=NULL WHERE id=?",
                             (cursor if isinstance(cursor, str) else "", cursor if isinstance(cursor, str) else "", now, account["id"]))
+        if added:
+            self.probe.event_wake.set()
+            self.probe.media_wake.set()
+            self.send_wake()
         return added
 
-    def read_message(self, message_id):
-        account = self.account()
+    def owner_message(self, message_id, account, full=False):
+        # Call under the shared lock, within the same scope as the operation.
+        # Authorization need not deserialize private text, media or reply state.
         if not account:
             raise WeixinError("not_bound")
-        with self.lock:
-            row = self.db.execute("SELECT * FROM weixin_inbox WHERE id=? AND account=? AND peer=?", (message_id, account["id"], account["owner"])).fetchone()
+        fields = "*" if full else "account,peer"
+        row = self.db.execute("SELECT " + fields + " FROM weixin_inbox WHERE id=? AND account=? AND peer=?", (message_id, account["id"], account["owner"])).fetchone()
         if not row:
             raise WeixinError("unknown_owner_message")
-        return {"message_id": row["id"], "text": row["text"], "created_at": self.probe.iso(row["created_at"]),
-                "kind": row["kind"], "unsupported_types": json.loads(row["unsupported"]), "source": "owner_weixin_dm",
-                "attachments": self.probe.media.list_for_message(row["id"]),
-                "reply_state": self.reply_state(row["id"])}
+        return row
+
+    def read_message(self, message_id):
+        with self.lock, self.db.read_scope():
+            account = self.account()
+            row = self.owner_message(message_id, account, full=True)
+            return {"message_id": row["id"], "text": row["text"], "created_at": self.probe.iso(row["created_at"]),
+                    "kind": row["kind"], "unsupported_types": json.loads(row["unsupported"]), "source": "owner_weixin_dm",
+                    "attachments": self.probe.media.list_for_message(row["id"]),
+                    "reply_state": self.reply_state(row["id"])}
 
     def reply_state(self, message_id):
         """Read committed slots, including legacy final replies, without writes.
 
         These are transport commitments, never evidence of dot mirroring.
         """
-        with self.lock:
+        with self.lock, self.db.read_scope():
             slots = {}
+            ids = {r[0] for r in self.db.execute("SELECT message_id FROM weixin_outbox WHERE message_id IN (?,?)",
+                                                (self.ack_send_id(message_id), message_id))}
             for phase, send_id in (("ack", self.ack_send_id(message_id)), ("final", message_id)):
-                exists = self.db.execute("SELECT 1 FROM weixin_outbox WHERE message_id=?", (send_id,)).fetchone()
-                slots[phase] = ({"committed": True, **self.send_status(send_id)} if exists else
+                slots[phase] = ({"committed": True, **self.send_status(send_id)} if send_id in ids else
                                 {"committed": False, "send_id": send_id, "status": "not_committed"})
         return {**slots, "next_phase": "none" if slots['final']['committed'] else
                 "final" if slots['ack']['committed'] else "ack",
@@ -301,11 +317,11 @@ class WeixinStore:
         return self._queue_reply(message_id, text, phase, require_ack=True)
 
     def _queue_reply(self, message_id, text, phase, require_ack):
-        self.read_message(message_id)
-        if not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192:
-            raise WeixinError("reply_text_must_be_1_to_8192_bytes")
         send_id = self.ack_send_id(message_id) if phase == "ack" else message_id
         with self.lock, self.db:
+            inbox = self.owner_message(message_id, self.account())
+            if not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192:
+                raise WeixinError("reply_text_must_be_1_to_8192_bytes")
             old = self.db.execute("SELECT text FROM weixin_outbox WHERE message_id=?", (send_id,)).fetchone()
             if old:
                 if old["text"] != text:
@@ -316,11 +332,11 @@ class WeixinStore:
                 if phase == "final" and require_ack and not self.db.execute("SELECT 1 FROM weixin_outbox WHERE message_id=? AND kind='reply_ack' AND source_message_id=?", (self.ack_send_id(message_id), message_id)).fetchone():
                     raise WeixinError("reply_ack_required")
                 self.check_queue_capacity()
-                inbox = self.db.execute("SELECT account,peer FROM weixin_inbox WHERE id=?", (message_id,)).fetchone()
                 self.db.execute("INSERT INTO weixin_outbox(message_id,account,peer,text,client_id,status,created_at,kind,source_message_id) VALUES(?,?,?,?,?,'queued',?,?,?)",
                                 (send_id, inbox["account"], inbox["peer"], text,
                                  "dots_" + (send_id if phase == "ack" else message_id[3:]), self.clock(),
                                  "reply_ack" if phase == "ack" else "reply", message_id))
+        self.send_wake()
         return self.send_status(send_id)
 
     def queue_notification(self, notification_id, text):
@@ -340,6 +356,7 @@ class WeixinStore:
                 self.check_queue_capacity()
                 self.db.execute("INSERT INTO weixin_outbox(message_id,account,peer,text,client_id,status,created_at,kind) VALUES(?,?,?,?,?,'queued',?,'notification')",
                                 (send_id, account["id"], account["owner"], text, "dots_" + send_id, self.clock()))
+        self.send_wake()
         return self.send_status(send_id)
 
     def check_queue_capacity(self):
@@ -349,6 +366,10 @@ class WeixinStore:
             raise WeixinError("send_queue_busy")
 
     def send_status(self, message_id):
+        with self.lock, self.db.read_scope():
+            return self._send_status(message_id)
+
+    def _send_status(self, message_id):
         account = self.account()
         if not account:
             raise WeixinError("not_bound")
@@ -356,7 +377,7 @@ class WeixinStore:
             row = self.db.execute("SELECT message_id,text,status,attempts,error_kind,server_code,accepted_at,kind,api_result,recipient_confirmed_at,upload_id,source_message_id FROM weixin_outbox WHERE message_id=? AND account=? AND peer=?",
                                   (message_id, account["id"], account["owner"])).fetchone()
         if not row:
-            self.read_message(message_id)
+            self.owner_message(message_id, account)
             return {"send_id": message_id, "status": "no_reply", "accepted": False, "delivered": None}
         result = dict(row)
         result["send_id"] = result.pop("message_id")
@@ -397,11 +418,11 @@ class WeixinStore:
                             (self.clock(), message_id))
 
     def send_once(self):
-        account = self.account()
-        if not account or account["status"] != "ready":
-            return False
         now = self.clock()
         with self.lock, self.db:
+            account = self.account()
+            if not account or account["status"] != "ready":
+                return False
             # Waiting finals do not monopolize the queue. Only their own ack
             # blocks them, including its bounded backoff/context/auth wait.
             # An uncertain ack is never resent; the independent final may proceed.
@@ -425,6 +446,11 @@ class WeixinStore:
                 return True
             if row['upload_id'] and not row['item_json']:
                 self.db.execute("UPDATE weixin_outbox SET status='preparing' WHERE message_id=?", (row['message_id'],))
+            if not row['upload_id']:
+                # Text has no CDN preparation gap. Identity, queue selection,
+                # latest context and sending claim all belong to this one
+                # guarded transaction. Commit BEFORE the irreversible POST.
+                self.db.execute("UPDATE weixin_outbox SET status='sending',attempts=attempts+1,context_at=? WHERE message_id=?", (context["received_at"], row["message_id"]))
         if row['upload_id'] and not row['item_json']:
             try:
                 item = self.probe.outbound.prepare(row['upload_id'], account)
@@ -443,23 +469,29 @@ class WeixinStore:
                 return True
         # CDN preparation may take time. Re-read identity, expiry and the latest
         # peer context immediately before committing a message POST.
-        account = self.account()
-        with self.lock, self.db:
-            row = self.db.execute('SELECT * FROM weixin_outbox WHERE message_id=?', (row['message_id'],)).fetchone()
-            if not account or account['status'] != 'ready' or row['status'] != 'queued':
-                return True
-            if row['upload_id']:
+        if row['upload_id']:
+            with self.lock, self.db:
+                account = self.account()
+                row = self.db.execute('SELECT * FROM weixin_outbox WHERE message_id=?', (row['message_id'],)).fetchone()
+                if not account or account['status'] != 'ready' or row['status'] != 'queued':
+                    return True
+                if row['peer'] != account['owner'] or row['account'] != account['id'] or row['attempts'] >= 3:
+                    kind = 'retry_limit' if row['attempts'] >= 3 else 'owner_identity_mismatch'
+                    self.db.execute("UPDATE weixin_outbox SET status='rejected',error_kind=? WHERE message_id=?", (kind,row['message_id']))
+                    return True
                 try:
                     self.probe.outbound.authorized(row['upload_id'])
-                    self.read_message(row['source_message_id'])
+                    self.owner_message(row['source_message_id'], account)
                 except WeixinError as exc:
                     self.db.execute("UPDATE weixin_outbox SET status='rejected',error_kind=?,item_json=NULL WHERE message_id=?", (exc.kind,row['message_id']))
                     return True
-            context = self.db.execute("SELECT token,received_at FROM weixin_peers WHERE account=? AND peer=?", (account['id'],row['peer'])).fetchone()
-            if not context:
-                self.db.execute("UPDATE weixin_outbox SET status='context_required',error_kind='fresh_inbound_required' WHERE message_id=?", (row['message_id'],))
-                return True
-            self.db.execute("UPDATE weixin_outbox SET status='sending',attempts=attempts+1,context_at=? WHERE message_id=?", (context["received_at"], row["message_id"]))
+                context = self.db.execute("SELECT token,received_at FROM weixin_peers WHERE account=? AND peer=?", (account['id'],row['peer'])).fetchone()
+                if not context:
+                    self.db.execute("UPDATE weixin_outbox SET status='context_required',error_kind='fresh_inbound_required' WHERE message_id=?", (row['message_id'],))
+                    return True
+                self.db.execute("UPDATE weixin_outbox SET status='sending',attempts=attempts+1,context_at=? WHERE message_id=?", (context["received_at"], row["message_id"]))
+        self.probe.latency.observe("send_queue_age", self.clock() - row["created_at"])
+        started = time.monotonic()
         outcome, kind, code = "delivery_unknown", "uncertain_api_result", None
         diagnostic = {"response_received": False}
         try:
@@ -511,6 +543,8 @@ class WeixinStore:
             # Timeout/network errors after POST may have delivered; never blindly resend.
             kind = "unexpected_send_error"
             diagnostic = {"response_received": False, "failure_kind": kind}
+        self.probe.latency.observe("weixin_send_http", time.monotonic() - started)
+        started = time.monotonic()
         with self.lock, self.db:
             if outcome == "context_required":
                 latest = self.db.execute("SELECT received_at FROM weixin_peers WHERE account=? AND peer=?", (account["id"], row["peer"])).fetchone()
@@ -522,15 +556,24 @@ class WeixinStore:
                 self.db.execute("UPDATE weixin_accounts SET status='auth_required',last_error='bot_auth_expired' WHERE id=?", (account["id"],))
             if row['upload_id'] and outcome in ('accepted','rejected','delivery_unknown'):
                 self.db.execute('UPDATE weixin_outbox SET item_json=NULL WHERE message_id=?', (row['message_id'],))
+        self.probe.latency.observe("send_outcome_commit", time.monotonic() - started)
         return True
 
     def poll_once(self):
+        if self.clock() < self.poll_after:
+            return False
         account = self.account()
-        if not account or account["status"] != "ready" or self.clock() < self.poll_after:
+        if not account or account["status"] != "ready":
             return False
         try:
-            response = self.client.poll(account)
-            self.ingest(account, response)
+            started = time.monotonic()
+            try:
+                response = self.client.poll(account)
+            finally:
+                self.probe.latency.observe("poll_http", time.monotonic() - started)
+            started = time.monotonic()
+            if self.ingest(account, response):
+                self.probe.latency.observe("inbound_commit", time.monotonic() - started)
             self.poll_after = self.clock() + 0.5
         except WeixinError as error:
             self.poll_after = self.clock() + (1 if error.kind == "api_timeout" else 30)
@@ -539,8 +582,8 @@ class WeixinStore:
         return True
 
     def status(self):
-        account = self.account()
-        with self.lock:
+        with self.lock, self.db.read_scope():
+            account = self.account()
             inbound = self.db.execute("SELECT count(*) FROM weixin_inbox").fetchone()[0]
             replies = {r["status"]: r["n"] for r in self.db.execute("SELECT status,count(*) n FROM weixin_outbox GROUP BY status")}
             latest = self.db.execute('SELECT id FROM weixin_inbox WHERE account=? AND peer=? ORDER BY created_at DESC,rowid DESC LIMIT 1', (account['id'],account['owner'])).fetchone() if account else None

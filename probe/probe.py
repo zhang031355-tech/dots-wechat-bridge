@@ -24,11 +24,13 @@ import threading
 import time
 from urllib.parse import urlsplit
 try:
+    from .latency import LatencyWindow
     from .storage import connect, StorageError
     from .weixin import WeixinStore, WeixinError, MESSAGE_EVENT
     from .media import MediaStore
     from .outbound import OutboundStore, upload_tools, MAX_RPC_BYTES
 except ImportError:
+    from latency import LatencyWindow
     from storage import connect, StorageError
     from weixin import WeixinStore, WeixinError, MESSAGE_EVENT
     from media import MediaStore
@@ -257,6 +259,10 @@ class Probe:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)
         self.lock = threading.RLock()
+        self.latency = LatencyWindow()
+        self.event_wake = threading.Event()
+        self.send_wake = threading.Event()
+        self.media_wake = threading.Event()
         self.clock = clock
         self.post = post or (lambda url, body, hdrs: post_https(url, body, hdrs, set(allowed_hosts)))
         self.allowed_hosts = set(allowed_hosts)
@@ -294,6 +300,10 @@ class Probe:
 
     def close(self):
         self.db.close()
+
+    def wake_all(self):
+        for wake in (self.event_wake, self.send_wake, self.media_wake):
+            wake.set()
 
     @staticmethod
     def event(name=EVENT_NAME):
@@ -355,6 +365,7 @@ class Probe:
             self.db.execute("INSERT INTO subscriptions(id,url,secret,old_secret,rotate_until,expires,verified_at,name) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET url=excluded.url,secret=excluded.secret,old_secret=excluded.old_secret,rotate_until=excluded.rotate_until,expires=excluded.expires,verified_at=excluded.verified_at,name=excluded.name",
                             (sub_id, sub["url"], secret, sub["old_secret"], sub["rotate_until"], expires,
                              old["verified_at"] if cached else now, params["name"]))
+        self.event_wake.set()
         return {"id": sub_id, "refreshBefore": self.iso(expires), "cursor": None, "truncated": False}
 
     @staticmethod
@@ -366,6 +377,7 @@ class Probe:
         with self.lock, self.db:
             self.db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
             self.db.execute("UPDATE pings SET status='cancelled' WHERE sub_id=? AND status='queued'", (sub_id,))
+        self.event_wake.set()
         return {}
 
     def emit(self):
@@ -381,6 +393,7 @@ class Probe:
                      "data": {"nonce": nonce}, "cursor": None}
             self.db.execute("INSERT INTO pings(id,nonce,sub_id,body,status) VALUES (?,?,?,?,'queued')",
                             (event_id, nonce, sub["id"], canonical(event)))
+        self.event_wake.set()
         return {"event_id": event_id, "status": "queued"}
 
     def acknowledge(self, args):
@@ -398,30 +411,38 @@ class Probe:
         return {"event_id": args["event_id"], "acknowledged": True, "already_acknowledged": already}
 
     def status(self):
-        with self.lock:
+        with self.lock, self.db.read_scope():
             rows = self.db.execute("SELECT id,status,attempts,ack_at,last_error,last_http FROM pings ORDER BY rowid DESC LIMIT 10").fetchall()
             count = self.db.execute("SELECT count(*) FROM subscriptions WHERE expires>?", (self.clock(),)).fetchone()[0]
         return {"active_subscriptions": count, "events": [dict(x) for x in rows], "weixin_connected": self.weixin.status()["connected"],
-                "recent_rpc": read_rpc_diagnostics(self.directory)}
+                "recent_rpc": read_rpc_diagnostics(self.directory), "latency": self.latency.snapshot()}
 
     def queue_weixin_messages(self):
-        account = self.weixin.account()
-        if not account:
-            return 0
+        started = time.monotonic()
         with self.lock, self.db:
+            account = self.weixin.account()
+            if not account:
+                return 0
             sub = self.db.execute("SELECT id FROM subscriptions WHERE name=? AND expires>?", (MESSAGE_EVENT, self.clock())).fetchone()
+            if not sub:
+                return 0
             queued = self.db.execute("SELECT count(*) FROM pings WHERE status='queued'").fetchone()[0]
-            if not sub or queued >= 64:
+            if queued >= 64:
                 return 0
             rows = self.db.execute("""SELECT id,created_at FROM weixin_inbox i WHERE account=? AND peer=? AND event_id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM weixin_attachments a WHERE a.message_id=i.id AND a.status IN ('queued','downloading'))
-                ORDER BY created_at LIMIT ?""", (account["id"], account["owner"], min(32, 64 - queued))).fetchall()
+                ORDER BY i.created_at,i.rowid LIMIT ?""", (account["id"], account["owner"], min(32, 64 - queued))).fetchall()
             for row in rows:
                 event_id = "evt_" + hashlib.sha256(canonical([MESSAGE_EVENT, sub["id"], row["id"]]).encode()).hexdigest()[:32]
                 body = canonical({"eventId": event_id, "name": MESSAGE_EVENT, "timestamp": self.iso(row["created_at"]),
                                   "data": {"message_id": row["id"]}, "cursor": None})
                 self.db.execute("INSERT INTO pings(id,nonce,sub_id,body,status,name,message_id) VALUES(?,'',?,?,'queued',?,?) ON CONFLICT(id) DO NOTHING", (event_id, sub["id"], body, MESSAGE_EVENT, row["id"]))
                 self.db.execute("UPDATE weixin_inbox SET event_id=? WHERE id=?", (event_id, row["id"]))
+        if rows:
+            self.latency.observe("event_queue_commit", time.monotonic() - started)
+            now = self.clock()
+            for row in rows:
+                self.latency.observe("inbound_age_at_event_queue", now - row["created_at"])
         return len(rows)
 
     def deliver_once(self):
@@ -438,6 +459,7 @@ class Probe:
             attempt = row["attempts"] + 1
             self.db.execute("UPDATE pings SET attempts=?,next_at=? WHERE id=?", (attempt, now + min(2 ** attempt, 60), row["id"]))
         body, sub = row["body"].encode(), dict(sub_row)
+        started = time.monotonic()
         try:
             code, _ = self.post(sub["url"], body, headers(sub, row["id"], body, now))
             failure = None
@@ -449,6 +471,8 @@ class Probe:
             code, failure = 0, "callback_timeout"
         except Exception:
             code, failure = 0, "callback_network_error"
+        self.latency.observe("callback_http", time.monotonic() - started)
+        started = time.monotonic()
         next_status = "delivered" if 200 <= code < 300 else "queued"
         if code in (410, 413) or (300 <= code < 500 and code not in (408, 429)) or attempt >= 6:
             next_status = "failed" if not 200 <= code < 300 else "delivered"
@@ -456,6 +480,7 @@ class Probe:
             self.db.execute("UPDATE pings SET status=?,last_error=?,last_http=? WHERE id=? AND status='queued'", (next_status, failure or (None if 200 <= code < 300 else "callback_http_error"), code or None, row["id"]))
             if code == 410:
                 self.db.execute("UPDATE subscriptions SET expires=0 WHERE id=?", (sub["id"],))
+        self.latency.observe("callback_outcome_commit", time.monotonic() - started)
         return True
 
     @staticmethod
@@ -487,6 +512,23 @@ class Probe:
         ] + upload_tools()
 
     def rpc(self, request):
+        started = time.monotonic()
+        stage = None
+        if isinstance(request, dict) and request.get("method") == "tools/call":
+            params = request.get("params")
+            if isinstance(params, dict):
+                name = params.get("name")
+                if name == "read_weixin_message":
+                    stage = "mcp_read"
+                elif name in ("reply_weixin_message", "reply_weixin_message_phase"):
+                    stage = "mcp_reply"
+        try:
+            return self._rpc(request)
+        finally:
+            if stage:
+                self.latency.observe(stage, time.monotonic() - started)
+
+    def _rpc(self, request):
         request_id = request.get("id") if isinstance(request, dict) else None
         try:
             if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
@@ -569,6 +611,78 @@ class Probe:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
 
 
+def start_workers(probe, stop):
+    """Wake after durable commits; scan as a fallback for retries/external CLI.
+
+    The events are hints, not queues. SQL remains authoritative after a crash.
+    Exactly one worker per transport is retained. Clear before scanning so a
+    signal during a scan cannot be lost. Limit drains to give other threads
+    useful opportunities to acquire the shared database mutex.
+    """
+    def signalled(wake, step, error_message):
+        wake.set()
+        while not stop.is_set():
+            wake.wait(1)
+            wake.clear()
+            if stop.is_set():
+                break
+            try:
+                for _ in range(8):
+                    if stop.is_set() or not step():
+                        break
+                else:
+                    wake.set()
+                    stop.wait(.01)
+            except StorageError:
+                os._exit(75)
+            except Exception:
+                print(error_message, file=sys.stderr)
+                stop.wait(.5)
+
+    next_cleanup = 0
+    def pump_step():
+        nonlocal next_cleanup
+        probe.queue_weixin_messages()
+        delivered = probe.deliver_once()
+        if time.monotonic() >= next_cleanup:
+            probe.outbound.cleanup()
+            next_cleanup = time.monotonic() + 5
+        (probe.directory / "worker-heartbeat").touch(mode=0o600)
+        return delivered
+
+    def media_step():
+        changed = probe.media.process_once()
+        if changed:
+            probe.event_wake.set()
+        return changed
+
+    def poll_weixin():
+        while not stop.is_set():
+            # Preserve the upstream minimum gap and error backoff, without
+            # repeatedly querying account state while the deadline is future.
+            if stop.wait(max(0, probe.weixin.poll_after - probe.clock())):
+                break
+            try:
+                if not probe.weixin.poll_once():
+                    stop.wait(.5)
+            except StorageError:
+                os._exit(75)
+            except Exception:
+                print("weixin poll failed; diagnostic content redacted", file=sys.stderr)
+                stop.wait(.5)
+
+    specifications = [
+        ('event-pump', signalled, (probe.event_wake, pump_step, "probe delivery failed; diagnostic content redacted")),
+        ('weixin-sender', signalled, (probe.send_wake, probe.weixin.send_once, 'weixin send failed; diagnostic content redacted')),
+        ('weixin-poller', poll_weixin, ()),
+        ('media-worker', signalled, (probe.media_wake, media_step, "media processing failed; diagnostic content redacted")),
+    ]
+    threads = [threading.Thread(name=name, target=fn, args=args, daemon=True) for name, fn, args in specifications]
+    for thread in threads:
+        thread.start()
+    return threads
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--state-dir", default=str(Path(__file__).resolve().parent / "state"))
@@ -598,49 +712,7 @@ def main():
     probe.weixin.recover_inflight()
     probe.media.recover_inflight()
     probe.outbound.recover_inflight()
-    def pump():
-        while not stop.wait(0.5):
-            try:
-                probe.queue_weixin_messages()
-                probe.deliver_once()
-                probe.outbound.cleanup()
-                (probe.directory / "worker-heartbeat").touch(mode=0o600)
-            except StorageError:
-                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
-            except Exception:
-                print("probe delivery failed; diagnostic content redacted", file=sys.stderr)
-    worker = threading.Thread(target=pump, daemon=True)
-    worker.start()
-    def send_weixin():
-        while not stop.wait(.5):
-            try:
-                probe.weixin.send_once()
-            except StorageError:
-                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
-            except Exception:
-                print('weixin send failed; diagnostic content redacted', file=sys.stderr)
-    sender = threading.Thread(target=send_weixin, daemon=True)
-    sender.start()
-    def poll_weixin():
-        while not stop.wait(0.5):
-            try:
-                probe.weixin.poll_once()
-            except StorageError:
-                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
-            except Exception:
-                print("weixin poll failed; diagnostic content redacted", file=sys.stderr)
-    poller = threading.Thread(target=poll_weixin, daemon=True)
-    poller.start()
-    def process_media():
-        while not stop.wait(.5):
-            try:
-                probe.media.process_once()
-            except StorageError:
-                os._exit(75)  # Fail closed; supervisor restarts a fresh DB session.
-            except Exception:
-                print("media processing failed; diagnostic content redacted", file=sys.stderr)
-    media_worker = threading.Thread(target=process_media, daemon=True)
-    media_worker.start()
+    worker, sender, poller, media_worker = start_workers(probe, stop)
     try:
         while line := sys.stdin.buffer.readline(MAX_RPC_BYTES + 1):
             if len(line) > MAX_RPC_BYTES:
@@ -669,6 +741,7 @@ def main():
                 print(canonical(response), flush=True)
     finally:
         stop.set()
+        probe.wake_all()
         worker.join(timeout=12)
         poller.join(timeout=1)
         media_worker.join(timeout=1)

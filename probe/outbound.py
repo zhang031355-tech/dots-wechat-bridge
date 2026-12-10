@@ -311,6 +311,7 @@ class OutboundStore:
                     VALUES(?,?,?,'',?,'queued',?,?,?,?)''',
                     (sid, account['id'], account['owner'], 'dots_' + sid, self.clock(), row['kind'], upload_id, message_id))
                 self.db.execute("UPDATE weixin_uploads SET status='committed',send_id=? WHERE id=?", (sid, upload_id))
+        self.probe.send_wake.set()
         return self.probe.weixin.send_status(sid)
 
     def prepare(self, upload_id, account):

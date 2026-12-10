@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import uuid
+from contextlib import nullcontext
 
 ORDERED_TABLES = frozenset(('pings', 'weixin_inbox', 'weixin_outbox', 'weixin_attachments'))
 WORKER_LOCK = 0x444F54535758
@@ -129,10 +130,24 @@ class Postgres:
             (WORKER_LOCK >> 32, WORKER_LOCK & 0xffffffff)).fetchone()[0]
 
     def _check_session(self):
-        row = self.connection.execute("SELECT pg_backend_pid(), current_setting('dots_bridge.session_nonce',true)").fetchone()
-        if row[0] != self.backend_pid or row[1] != self.session_nonce or (self.exclusive and not self._owns_worker_lock()):
+        # Same checks in a single server round trip. Never cache a successful
+        # lock or session check across transactions.
+        sql = "SELECT pg_backend_pid(), current_setting('dots_bridge.session_nonce',true)"
+        if self.exclusive:
+            sql += """, EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                AND pid=pg_backend_pid() AND granted AND classid=%s::oid
+                AND objid=%s::oid AND objsubid=1)"""
+            row = self.connection.execute(sql, (WORKER_LOCK >> 32, WORKER_LOCK & 0xffffffff)).fetchone()
+        else:
+            row = self.connection.execute(sql).fetchone()
+        if row[0] != self.backend_pid or row[1] != self.session_nonce or (self.exclusive and not row[2]):
             self.failed = True
             raise StorageError('database_session_affinity_lost')
+
+    def read_scope(self):
+        # Caller holds the shared RLock. Reads of one RPC share the guard and
+        # transaction; when already inside a write transaction, don't nest.
+        return nullcontext() if self.transactions else self
 
     def executescript(self, sql):
         for statement in sql.split(';'):
@@ -227,6 +242,11 @@ class Postgres:
 class SQLite(sqlite3.Connection):
     remote = False
     failed = False
+
+    def read_scope(self):
+        # SQLite's nested connection contexts can prematurely commit a write.
+        # The shared RLock already serializes these reads.
+        return nullcontext()
 
     def columns(self, table):
         if not re.fullmatch(r'[a-z_]+', table):
