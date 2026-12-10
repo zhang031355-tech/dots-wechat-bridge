@@ -32,3 +32,19 @@ jobs:
       - run: python scripts/pg-resource-check.py
       - run: docker build -t dotsbridge:test .
       - run: BRIDGE_TEST_IMAGE=dotsbridge:test python scripts/runtime-smoke.py
+      - name: Synthetic latency under app resource limits
+        run: |
+          mkdir -p "${RUNNER_TEMP}/latency-results"
+          chmod 0777 "${RUNNER_TEMP}/latency-results"
+          docker run --rm --network host --read-only --tmpfs /tmp:rw,nosuid,nodev,size=160m \
+            --cpus=0.1 --memory=256m --env TEST_DATABASE_URL \
+            --volume "$PWD:/benchmark:ro" \
+            --volume "${RUNNER_TEMP}/latency-results:/results:rw" \
+            --entrypoint python dotsbridge:test /benchmark/scripts/latency-benchmark.py \
+            --source /app --postgres --rtt-ms 5 --output /results/after.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: synthetic-latency-0.1cpu-256m
+          path: ${{ runner.temp }}/latency-results/after.json
+          if-no-files-found: warn
