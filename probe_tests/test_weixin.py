@@ -2,9 +2,12 @@ import base64
 import json
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import patch
 
-from probe.probe import Probe, RpcError
+from probe.probe import Probe, RpcError, start_workers
 from probe.weixin import MESSAGE_EVENT, WeixinError, api_base, public_ip, parse_api_json
 
 SECRET = "whsec_" + base64.b64encode(b"b" * 32).decode()
@@ -57,11 +60,122 @@ class WeixinTests(unittest.TestCase):
         return self.probe.weixin.ingest(self.probe.weixin.account(), {"ret": 0, "msgs": list(messages), "get_updates_buf": cursor})
 
     def inbound_id(self, source="18446744073709551615"):
-        return self.probe.db.execute("SELECT id FROM weixin_inbox WHERE source_id=?", (source,)).fetchone()["id"]
+        with self.probe.lock:
+            return self.probe.db.execute("SELECT id FROM weixin_inbox WHERE source_id=?", (source,)).fetchone()["id"]
 
     def subscribe(self, name):
         return self.probe.subscribe({"name": name, "arguments": {}, "delivery": {"mode": "webhook",
             "url": "https://callbacks.example.com/synthetic-callback", "secret": SECRET}})
+
+    def test_latency_wakes_only_after_successful_commit(self):
+        self.probe.event_wake.clear()
+        self.probe.send_wake.clear()
+        self.probe.media_wake.clear()
+        original = self.probe.db.execute
+
+        def fail_cursor(sql, args=()):
+            if sql.startswith("UPDATE weixin_accounts SET cursor="):
+                raise RuntimeError("synthetic_rollback")
+            return original(sql, args)
+
+        with patch.object(self.probe.db, 'execute', side_effect=fail_cursor):
+            with self.assertRaisesRegex(RuntimeError, "synthetic_rollback"):
+                self.ingest(self.message())
+        self.assertFalse(self.probe.event_wake.is_set())
+        self.assertFalse(self.probe.send_wake.is_set())
+        self.assertFalse(self.probe.media_wake.is_set())
+        self.assertEqual(original("SELECT count(*) FROM weixin_inbox").fetchone()[0], 0)
+
+        self.ingest(self.message())
+        self.assertTrue(self.probe.event_wake.is_set())
+        self.assertTrue(self.probe.media_wake.is_set())
+        self.probe.send_wake.clear()
+        mid = self.inbound_id()
+
+        def fail_insert(sql, args=()):
+            if sql.startswith("INSERT INTO weixin_outbox"):
+                original(sql, args)
+                raise RuntimeError("synthetic_rollback")
+            return original(sql, args)
+
+        with patch.object(self.probe.db, 'execute', side_effect=fail_insert):
+            with self.assertRaisesRegex(RuntimeError, "synthetic_rollback"):
+                self.probe.weixin.queue_reply(mid, "fixture reply")
+        self.assertFalse(self.probe.send_wake.is_set())
+        self.assertEqual(original("SELECT count(*) FROM weixin_outbox").fetchone()[0], 0)
+        self.probe.weixin.queue_reply(mid, "fixture reply")
+        self.assertTrue(self.probe.send_wake.is_set())
+
+    def test_latency_text_claim_is_committed_before_network(self):
+        self.ingest(self.message())
+        mid = self.inbound_id()
+        self.probe.weixin.queue_reply(mid, "fixture reply")
+        self.now += 1
+        self.ingest(self.message("latest", context="latest-fixture-context"))
+        original_send = self.client.send
+        observations = []
+
+        def inspect_claim(account, peer, text, client_id, context):
+            with self.probe.lock:
+                db = self.probe.db
+                self.assertFalse(db.transactions if db.remote else db.in_transaction)
+                row = db.execute("SELECT status,attempts FROM weixin_outbox WHERE message_id=?", (mid,)).fetchone()
+                observations.append((row["status"], row["attempts"], context))
+            return original_send(account, peer, text, client_id, context)
+
+        with patch.object(self.client, 'send', side_effect=inspect_claim):
+            self.assertTrue(self.probe.weixin.send_once())
+        self.assertEqual(observations, [("sending", 1, "latest-fixture-context")])
+        self.assertTrue(self.probe.weixin.send_status(mid)["accepted"])
+
+    def test_latency_worker_recovers_queue_and_signal_during_callback(self):
+        self.subscribe(MESSAGE_EVENT)
+        self.ingest(self.message())
+        mid = self.inbound_id()
+        self.probe.weixin.queue_reply(mid, "fixture reply")
+        self.probe.close()
+        self.probe = self.open_probe()
+        # No real long polling. All responses are fixtures.
+        self.probe.weixin.poll_once = lambda: False
+        first_callback, release_callback = threading.Event(), threading.Event()
+        old_post = self.probe.post
+
+        def gated_post(url, body, headers):
+            if not first_callback.is_set():
+                first_callback.set()
+                release_callback.wait(5)
+            return old_post(url, body, headers)
+
+        self.probe.post = gated_post
+        stop = threading.Event()
+        threads = start_workers(self.probe, stop)
+        try:
+            self.assertTrue(first_callback.wait(5))
+            self.ingest(self.message("second"))
+            second = self.inbound_id("second")
+            self.probe.weixin.queue_reply(second, "second fixture reply")
+            release_callback.set()
+            until = time.monotonic() + 8
+            while time.monotonic() < until:
+                with self.probe.lock:
+                    events = self.probe.db.execute("SELECT status FROM pings").fetchall()
+                    sends = self.probe.db.execute("SELECT status FROM weixin_outbox").fetchall()
+                if len(events) == len(sends) == 2 and all(r[0]=="delivered" for r in events) and all(r[0]=="accepted" for r in sends):
+                    break
+                time.sleep(.02)
+            else:
+                self.fail("durable queues not drained")
+            self.assertEqual(len(self.callback_events), 2)
+            self.assertEqual(len(self.client.sent), 2)
+            self.assertEqual([e["data"]["message_id"] for e in self.callback_events], [mid, second])
+            self.assertEqual([x[1] for x in self.client.sent], ["fixture reply", "second fixture reply"])
+        finally:
+            release_callback.set()
+            stop.set()
+            self.probe.wake_all()
+            for thread in threads:
+                thread.join(5)
+            self.assertFalse(any(t.is_alive() for t in threads))
 
     def test_owner_group_echo_filter_and_lossless_dedup(self):
         good = self.message()
