@@ -57,6 +57,7 @@ class CloudTests(unittest.TestCase):
                 self.assertNotIn(secret, text)
             self.assertIn('api_key: env:CONTROL_PLANE_API_KEY', text)
             self.assertIn('127.0.0.1:0', text)
+            self.assertIn('stdio_failure_policy: restart', text)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_renderer_rejects_wildcards_and_readonly_paths(self):
@@ -87,12 +88,42 @@ class CloudTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.assertFalse(health.healthy(root))
-            (root / 'worker-heartbeat').touch()
+            (root / 'worker-heartbeat').write_text(str(os.getpid()))
             (root / 'service-health.url').write_text('http://remote.example.test:80')
             with patch('http.client.HTTPConnection') as http:
                 self.assertFalse(health.healthy(root)); http.assert_not_called()
             os.utime(root / 'worker-heartbeat', (1, 1))
             self.assertFalse(health.healthy(root))
+
+    def test_worker_must_be_alive_even_with_recent_heartbeat(self):
+        health = script('cloud-healthcheck.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            beat = root / 'worker-heartbeat'
+            (root / 'service-health.url').write_text('http://127.0.0.1:12345')
+            with patch('http.client.HTTPConnection') as http:
+                http.return_value.getresponse.return_value.status = 200
+                for bad in ('', '-1', '0', 'invalid'):
+                    beat.write_text(bad)
+                    self.assertFalse(health.healthy(root))
+                beat.write_text(str(os.getpid()))
+                with patch.object(health.os, 'kill', side_effect=ProcessLookupError):
+                    self.assertFalse(health.healthy(root))
+                http.assert_not_called()
+                self.assertTrue(health.healthy(root))
+                os.utime(beat, (1, 1))
+                self.assertFalse(health.healthy(root))
+
+    def test_storage_failure_only_logs_fixed_categories(self):
+        import contextlib
+        import io
+        from probe.probe import storage_failure
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            storage_failure(StorageError('database_session_lost'))
+            storage_failure(StorageError('private-fixture-url'))
+        self.assertEqual(out.getvalue().splitlines(), [
+            'bridge_storage_failure database_session_lost', 'bridge_storage_failure other'])
 
     def test_diagnostics_are_bounded_and_keep_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
