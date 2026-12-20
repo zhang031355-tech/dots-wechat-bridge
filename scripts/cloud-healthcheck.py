@@ -11,9 +11,13 @@ from urllib.parse import urlsplit
 def healthy(directory):
     directory = Path(directory)
     heartbeat = directory / 'worker-heartbeat'
-    if not heartbeat.exists() or time.time() - heartbeat.stat().st_mtime > 60:
-        return False
     try:
+        # A replacement shares /tmp with its predecessor. Check the writer
+        # even during the client's restart backoff, before the next unlink.
+        pid = int(heartbeat.read_text(encoding='ascii'))
+        if pid <= 0 or time.time() - heartbeat.stat().st_mtime > 60:
+            return False
+        os.kill(pid, 0)
         url = urlsplit((directory / 'service-health.url').read_text().strip())
         if url.scheme != 'http' or url.hostname != '127.0.0.1' or not url.port:
             return False

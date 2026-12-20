@@ -41,7 +41,7 @@ control_plane:
   tunnel_id: {tunnel}
   api_key: env:CONTROL_PLANE_API_KEY
 mcp:
-  stdio_failure_policy: exit
+  stdio_failure_policy: restart
   max_concurrent_requests: 1
   commands:
     - channel: main

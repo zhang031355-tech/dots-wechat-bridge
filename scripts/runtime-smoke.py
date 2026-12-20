@@ -29,6 +29,59 @@ with psycopg.connect(url, autocommit=True) as admin:
     admin.execute('CREATE SCHEMA ' + schema)
 
 
+def exercise_recovery(child):
+    """Only target the worker blocked on this random fixture's private table."""
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute("SET statement_timeout='8s'")
+        table = schema + '.weixin_accounts'
+        with admin.transaction():
+            admin.execute('LOCK TABLE ' + table + ' IN ACCESS EXCLUSIVE MODE')
+            for _ in range(60):
+                row = admin.execute("""SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+                    WHERE l.relation=%s::regclass AND l.database=a.datid AND a.datname=current_database()
+                    AND a.application_name='dots-wechat-bridge' AND NOT l.granted
+                    AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid))""", (table,)).fetchone()
+                if row:
+                    break
+                time.sleep(.05)
+            if not row or not admin.execute('SELECT pg_terminate_backend(%s,3000)', row).fetchone()[0]:
+                raise RuntimeError('fixture_worker_not_found')
+            started = time.monotonic()
+            # Simulate a short period in which a replacement cannot own the lock.
+            admin.execute('SELECT pg_advisory_lock(%s)', (0x444F54535758,))
+        time.sleep(5)
+        if child.poll() is not None:
+            raise RuntimeError('tunnel_exited_after_session_loss')
+        if ready():
+            raise RuntimeError('stale_worker_reported_ready')
+        before = ControlPlane.polls
+    for _ in range(150):
+        if child.poll() is not None:
+            break
+        if ready() and ControlPlane.polls > before:
+            with psycopg.connect(url, autocommit=True) as check:
+                # Verify a different backend owns the session lock.
+                owners = check.execute("""SELECT pid FROM pg_locks WHERE locktype='advisory'
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    AND classid=%s AND objid=%s AND objsubid=1 AND granted""",
+                    (0x444F54535758 >> 32, 0x444F54535758 & 0xffffffff)).fetchall()
+                if len(owners) == 1 and owners[0][0] != row[0]:
+                    return round(time.monotonic() - started, 3)
+        time.sleep(.1)
+    raise RuntimeError('fixture_worker_not_recovered')
+
+
+def ready():
+    conn = http.client.HTTPConnection('127.0.0.1', 58080, timeout=1)
+    try:
+        conn.request('GET', '/readyz')
+        return conn.getresponse().status == 200
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
 class ControlPlane(BaseHTTPRequestHandler):
     polls = 0
     def do_GET(self):
@@ -71,11 +124,7 @@ try:
                 for _ in range(300):
                     if child.poll() is not None:
                         break
-                    try:
-                        conn = http.client.HTTPConnection('127.0.0.1', 58080, timeout=1)
-                        conn.request('GET', '/readyz'); healthy = conn.getresponse().status == 200; conn.close()
-                    except OSError:
-                        pass
+                    healthy = ready()
                     # Sample this process subtree only; /proc memory is observation.
                     rss = 0
                     parents, sizes = {}, {}
@@ -96,7 +145,8 @@ try:
                     time.sleep(.1)
                 if not healthy:
                     log.seek(0); print(log.read()[-8000:]); raise RuntimeError('synthetic_runtime_not_ready')
-                print(json.dumps({'official_runtime': '0.0.22', 'ready': healthy, 'local_control_plane_polls': ControlPlane.polls,
+                recovery = exercise_recovery(child)
+                print(json.dumps({'session_recovery_seconds': recovery, 'official_runtime': '0.0.22', 'ready': healthy, 'local_control_plane_polls': ControlPlane.polls,
                                   'sampled_process_tree_rss_bytes': None if image else peak,
                                   'docker_image': image, 'real_openai_tunnel': False, 'real_weixin_sends': 0}))
             finally:
