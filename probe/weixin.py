@@ -490,7 +490,9 @@ class WeixinStore:
                     self.db.execute("UPDATE weixin_outbox SET status='context_required',error_kind='fresh_inbound_required' WHERE message_id=?", (row['message_id'],))
                     return True
                 self.db.execute("UPDATE weixin_outbox SET status='sending',attempts=attempts+1,context_at=? WHERE message_id=?", (context["received_at"], row["message_id"]))
-        self.probe.latency.observe("send_queue_age", self.clock() - row["created_at"])
+        age = self.clock() - row["created_at"]
+        self.probe.latency.observe("send_queue_age", age)
+        self.probe.latency.observe("send_retry_age" if row["attempts"] else "send_first_attempt_age", age)
         started = time.monotonic()
         outcome, kind, code = "delivery_unknown", "uncertain_api_result", None
         diagnostic = {"response_received": False}

@@ -7,7 +7,7 @@ STAGES = (
     'poll_http', 'inbound_commit', 'inbound_age_at_event_queue',
     'event_queue_commit', 'callback_http', 'callback_outcome_commit',
     'mcp_read', 'mcp_reply', 'send_queue_age', 'weixin_send_http',
-    'send_outcome_commit',
+    'send_outcome_commit', 'send_first_attempt_age', 'send_retry_age',
 )
 WINDOW = 256
 
