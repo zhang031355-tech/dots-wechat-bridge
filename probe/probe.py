@@ -611,6 +611,18 @@ class Probe:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "Internal error"}}
 
 
+def storage_failure(error):
+    # Fixed labels only. Exception text may contain a DSN or user content.
+    known = {'database_connection_failed', 'database_session_lost',
+             'database_session_affinity_lost', 'database_commit_unknown',
+             'database_worker_already_running', 'database_session_pooling_required',
+             'database_tls_verification_required', 'durable_media_incomplete',
+             'durable_media_hash_mismatch'}
+    reason = error.args[0] if error.args and isinstance(error.args[0], str) else None
+    print('bridge_storage_failure', reason if reason in known else 'other',
+          file=sys.stderr, flush=True)
+
+
 def start_workers(probe, stop):
     """Wake after durable commits; scan as a fallback for retries/external CLI.
 
@@ -633,12 +645,14 @@ def start_workers(probe, stop):
                 else:
                     wake.set()
                     stop.wait(.01)
-            except StorageError:
+            except StorageError as error:
+                storage_failure(error)
                 os._exit(75)
             except Exception:
                 print(error_message, file=sys.stderr)
                 stop.wait(.5)
 
+    heartbeat = probe.directory / "worker-heartbeat"
     next_cleanup = 0
     def pump_step():
         nonlocal next_cleanup
@@ -647,7 +661,11 @@ def start_workers(probe, stop):
         if time.monotonic() >= next_cleanup:
             probe.outbound.cleanup()
             next_cleanup = time.monotonic() + 5
-        (probe.directory / "worker-heartbeat").touch(mode=0o600)
+        if not heartbeat.exists():
+            heartbeat.write_text(str(os.getpid()), encoding="ascii")
+            heartbeat.chmod(0o600)
+        else:
+            heartbeat.touch()
         return delivered
 
     def media_step():
@@ -665,7 +683,8 @@ def start_workers(probe, stop):
             try:
                 if not probe.weixin.poll_once():
                     stop.wait(.5)
-            except StorageError:
+            except StorageError as error:
+                storage_failure(error)
                 os._exit(75)
             except Exception:
                 print("weixin poll failed; diagnostic content redacted", file=sys.stderr)
@@ -695,6 +714,8 @@ def main():
     if not (args.emit or args.status):
         try:
             worker_lock = acquire_worker_lock(args.state_dir)
+            # A replacement must complete its own pump before reporting ready.
+            (Path(args.state_dir) / "worker-heartbeat").unlink(missing_ok=True)
         except BlockingIOError:
             print("bridge already running for this private state directory", file=sys.stderr)
             return 1
@@ -754,6 +775,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except StorageError as error:
+        storage_failure(error)
+        sys.exit(75)
     except Exception:
         print('bridge_start_or_storage_failed; private details redacted', file=sys.stderr)
         sys.exit(75)

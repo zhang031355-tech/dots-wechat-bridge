@@ -241,6 +241,10 @@ class WeixinTests(unittest.TestCase):
         self.ingest(self.message("fresh", context="fresh-context"))
         self.probe.weixin.send_once()
         self.assertEqual(self.client.sent[-1][3], "fresh-context")
+        stages = self.probe.latency.snapshot()['stages']
+        self.assertEqual(stages['send_first_attempt_age']['n'], 1)
+        self.assertEqual(stages['send_retry_age']['p50_ms'], 172800000)
+        self.assertEqual(stages['send_queue_age']['n'], 2)
         self.assertEqual(self.client.sent[0][2], self.client.sent[-1][2])
         self.assertTrue(self.probe.weixin.send_status(mid)["accepted"])
 
